@@ -30,7 +30,7 @@ jobs:
         run: cargo fmt --check
 
       - name: Lint
-        run: cargo clippy --release --all-targets -- -D warnings
+        run: cargo clippy --locked --release --all-targets -- -D warnings
 
       # Tests, builds, packages, verifies the ZIP and runs --self-test / --smoke-test.
       - name: Build, test, and package Windows release

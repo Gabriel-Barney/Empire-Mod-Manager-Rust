@@ -2,6 +2,7 @@
 
 use super::theme::{self, HAlign, Tone};
 use super::{App, Drag, dialogs::Dialog};
+use crate::game::GameEdition;
 use crate::model;
 use egui::{Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
@@ -179,10 +180,11 @@ impl App {
             summary.min + vec2(8.0, 12.0),
             summary.max - vec2(14.0, 23.0),
         );
-        let workshop = self.library.iter().filter(|m| m.is_workshop()).count();
+        let library = self.catalog.entries();
+        let workshop = library.iter().filter(|m| m.is_workshop()).count();
         let values = [
-            (self.library.len(), "INSTALLED"),
-            (self.state.presets.len(), "PRESETS"),
+            (library.len(), "INSTALLED"),
+            (self.workspace.presets().len(), "PRESETS"),
             (workshop, "WORKSHOP"),
         ];
         let width = tiles.width() / 3.0;
@@ -233,7 +235,7 @@ impl App {
         )
         .clicked()
         {
-            self.dialog = Some(Dialog::folders(&self.state.settings));
+            self.dialog = Some(Dialog::folders(self.workspace.settings()));
         }
         if theme::button_at(
             ui,
@@ -269,7 +271,7 @@ impl App {
         let parts = rows(inner, &[60.0, -1.0, 80.0]);
         theme::heading(ui, parts[0], "YOUR COLLECTION", "Saved presets");
         let list = parts[1];
-        if self.state.presets.is_empty() {
+        if self.workspace.presets().is_empty() {
             empty_state(
                 ui,
                 list,
@@ -284,7 +286,7 @@ impl App {
                 .id_salt("presets")
                 .auto_shrink([false; 2])
                 .show(&mut child, |ui| {
-                    for (i, preset) in self.state.presets.iter().enumerate() {
+                    for (i, preset) in self.workspace.presets().iter().enumerate() {
                         let (row, response) = ui
                             .allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
                         let is_selected = selected == Some(i);
@@ -338,11 +340,9 @@ impl App {
                             theme::TEXT,
                             HAlign::Left,
                         );
-                        let edition = if preset.game == model::EAW {
-                            "Empire at War"
-                        } else {
-                            "FoC"
-                        };
+                        let edition = GameEdition::parse(&preset.game)
+                            .unwrap_or(GameEdition::ForcesOfCorruption)
+                            .short_label();
                         let caption = format!("{edition} · {} mods", preset.mods.len());
                         theme::text_in(
                             ui,
@@ -388,7 +388,7 @@ impl App {
         if theme::button_at(ui, vmargin(halves[1], 3.0), "Delete", Tone::Normal, has).clicked()
             && let Some(i) = self.current_index()
         {
-            let name = self.state.presets[i].name.clone();
+            let name = self.workspace.presets()[i].name.clone();
             self.dialog = Some(Dialog::confirm_delete_preset(i, &name));
         }
     }
@@ -396,7 +396,7 @@ impl App {
     fn configuration_card(&mut self, ui: &mut Ui, rect: Rect) {
         theme::card(ui, rect);
         let inner = rect.shrink(16.0);
-        let plan = self.launch_plan();
+        let plan = self.launch_preview();
         let required = matches!(plan, Some(Err(_)));
         let expanded = self.preview_expanded || required;
         let parts = rows(
@@ -435,18 +435,16 @@ impl App {
             "preset-name",
         );
         if response.changed() {
-            if let Some(p) = self.current_mut() {
-                p.name = name;
-            }
-            self.mark_dirty();
+            self.workspace.rename_current(name);
+            self.after_edit();
         }
 
         // Edition choice.
         let game = self.current_game();
         let halves = columns(parts[2], &[0.57, 0.43], 5.0);
         for (half, (label, value)) in halves.iter().zip([
-            ("Forces of Corruption", model::FOC),
-            ("Empire at War", model::EAW),
+            (GameEdition::ForcesOfCorruption.label(), model::FOC),
+            (GameEdition::EmpireAtWar.label(), model::EAW),
         ]) {
             let r = Rect::from_min_max(half.min + vec2(0.0, 4.0), half.max);
             let checked = game == value;
@@ -502,10 +500,8 @@ impl App {
                     .clicked()
                 && !checked
             {
-                if let Some(p) = self.current_mut() {
-                    p.game = value.into();
-                }
-                self.mark_dirty();
+                self.workspace.set_edition(value);
+                self.after_edit();
             }
         }
 
@@ -530,16 +526,25 @@ impl App {
 
         let buttons = parts[5];
         let mut x = buttons.left();
-        for (label, action) in [("↑ Up", 0), ("↓ Down", 1), ("Remove", 2)] {
+        enum OrderAction {
+            Up,
+            Down,
+            Remove,
+        }
+        for (label, action) in [
+            ("↑ Up", OrderAction::Up),
+            ("↓ Down", OrderAction::Down),
+            ("Remove", OrderAction::Remove),
+        ] {
             let width = theme::text_width(ui, label, theme::regular(9.0)) + 28.0;
             let r = Rect::from_min_size(pos2(x, buttons.top() + 3.0), vec2(width.max(72.0), 34.0));
             x = r.right() + 6.0;
             let enabled = self.order_selected.is_some();
             if theme::button_at(ui, r, label, Tone::Normal, enabled).clicked() {
                 match action {
-                    0 => self.move_order(-1),
-                    1 => self.move_order(1),
-                    _ => self.remove_order(),
+                    OrderAction::Up => self.move_order(-1),
+                    OrderAction::Down => self.move_order(1),
+                    OrderAction::Remove => self.remove_order(),
                 }
             }
         }
@@ -564,7 +569,7 @@ impl App {
         if theme::button_at(
             ui,
             vmargin(commands[1], 3.0).with_max_x(commands[1].right() - 6.0),
-            "Copy command",
+            "Copy PowerShell",
             Tone::Normal,
             matches!(plan, Some(Ok(_))),
         )
@@ -590,7 +595,8 @@ impl App {
             theme::input_surface(ui, area, false, false);
             let text = match &plan {
                 None => "Create a preset to get started.".to_string(),
-                Some(Ok(plan)) => plan.preview(),
+                // The PowerShell command exactly as it is copied.
+                Some(Ok(plan)) => plan.powershell(),
                 Some(Err(e)) => e.clone(),
             };
             let mut child =
@@ -660,7 +666,7 @@ impl App {
             );
             return;
         };
-        if self.state.presets[index].mods.is_empty() {
+        if self.workspace.presets()[index].mods.is_empty() {
             empty_state(
                 ui,
                 rect,
@@ -675,99 +681,105 @@ impl App {
         let mut slots: Vec<Rect> = Vec::new();
         let dragging = matches!(self.drag, Some(Drag::Preset(_)));
         let pointer = ui.input(|i| i.pointer.hover_pos());
-        let scroll = egui::ScrollArea::vertical()
+        let mut area = egui::ScrollArea::vertical()
             .id_salt("load-order")
-            .auto_shrink([false; 2])
-            .show(&mut child, |ui| {
-                let preset = &self.state.presets[index];
-                for (i, m) in preset.mods.iter().enumerate() {
-                    let (row, response) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), 52.0),
-                        Sense::click_and_drag(),
-                    );
-                    slots.push(row);
-                    let selected = self.order_selected == Some(i);
-                    let card = row.shrink2(vec2(2.0, 3.0));
-                    let fill = if selected {
-                        theme::SELECTED_MOD
-                    } else if response.hovered() {
-                        theme::ELEVATED
-                    } else {
-                        theme::PANEL
-                    };
-                    let edge = if selected {
-                        theme::SELECTED_MOD_EDGE.gamma_multiply(0.43)
-                    } else {
-                        theme::BORDER
-                    };
-                    let painter = ui.painter();
-                    painter.rect(card, 8, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
-                    if selected {
-                        painter.rect_filled(
-                            Rect::from_min_size(
-                                card.min + vec2(0.0, 10.0),
-                                vec2(2.0, card.height() - 20.0),
-                            ),
-                            0,
-                            theme::SELECTED_MOD_EDGE,
-                        );
-                    }
-                    let content = row.shrink2(vec2(12.0, 0.0));
-                    let number = Rect::from_min_size(
-                        pos2(
-                            content.left(),
-                            content.top() + (content.height() - 26.0) / 2.0,
+            .auto_shrink([false; 2]);
+        if let Some(offset) = self.order_scroll.take_target() {
+            area = area.vertical_scroll_offset(offset);
+        }
+        let scroll = area.show(&mut child, |ui| {
+            let preset = &self.workspace.presets()[index];
+            for (i, m) in preset.mods.iter().enumerate() {
+                let (row, response) = ui
+                    .allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click_and_drag());
+                slots.push(row);
+                let selected = self.order_selected == Some(i);
+                let card = row.shrink2(vec2(2.0, 3.0));
+                let fill = if selected {
+                    theme::SELECTED_MOD
+                } else if response.hovered() {
+                    theme::ELEVATED
+                } else {
+                    theme::PANEL
+                };
+                let edge = if selected {
+                    theme::SELECTED_MOD_EDGE.gamma_multiply(0.43)
+                } else {
+                    theme::BORDER
+                };
+                let painter = ui.painter();
+                painter.rect(card, 8, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
+                if selected {
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            card.min + vec2(0.0, 10.0),
+                            vec2(2.0, card.height() - 20.0),
                         ),
-                        vec2(28.0, 26.0),
+                        0,
+                        theme::SELECTED_MOD_EDGE,
                     );
-                    theme::badge(
-                        ui,
-                        number,
-                        &format!("{:02}", i + 1),
-                        theme::regular(10.0),
-                        if selected {
-                            theme::SELECTED_MOD_EDGE
-                        } else {
-                            theme::AMBER
-                        },
-                        theme::ELEVATED,
-                    );
-                    let text =
-                        Rect::from_min_max(pos2(content.left() + 38.0, content.top()), content.max);
-                    let title = format!(
-                        "{}{}",
-                        if m.installed() { "" } else { "[Missing] " },
-                        m.name
-                    );
-                    theme::text_in(
-                        ui,
-                        Rect::from_min_size(text.min + vec2(0.0, 7.0), vec2(text.width(), 23.0)),
-                        &title,
-                        theme::regular(10.0),
-                        theme::TEXT,
-                        HAlign::Left,
-                    );
-                    let subtitle = if m.version.is_empty() {
-                        m.source.clone()
-                    } else {
-                        format!("{} · {}", m.source, m.version)
-                    };
-                    theme::text_in(
-                        ui,
-                        Rect::from_min_size(text.min + vec2(0.0, 30.0), vec2(text.width(), 18.0)),
-                        &subtitle,
-                        theme::regular(8.5),
-                        theme::MUTED,
-                        HAlign::Left,
-                    );
-                    if response.clicked() {
-                        clicked = Some(i);
-                    }
-                    if response.drag_started() {
-                        drag_start = Some(i);
-                    }
                 }
-            });
+                let content = row.shrink2(vec2(12.0, 0.0));
+                let number = Rect::from_min_size(
+                    pos2(
+                        content.left(),
+                        content.top() + (content.height() - 26.0) / 2.0,
+                    ),
+                    vec2(28.0, 26.0),
+                );
+                theme::badge(
+                    ui,
+                    number,
+                    &format!("{:02}", i + 1),
+                    theme::regular(10.0),
+                    if selected {
+                        theme::SELECTED_MOD_EDGE
+                    } else {
+                        theme::AMBER
+                    },
+                    theme::ELEVATED,
+                );
+                let text =
+                    Rect::from_min_max(pos2(content.left() + 38.0, content.top()), content.max);
+                let title = format!(
+                    "{}{}",
+                    if self.catalog.is_available(&m.path) == Some(false) {
+                        "[Missing] "
+                    } else {
+                        ""
+                    },
+                    m.name
+                );
+                theme::text_in(
+                    ui,
+                    Rect::from_min_size(text.min + vec2(0.0, 7.0), vec2(text.width(), 23.0)),
+                    &title,
+                    theme::regular(10.0),
+                    theme::TEXT,
+                    HAlign::Left,
+                );
+                let subtitle = if m.version.is_empty() {
+                    m.source.clone()
+                } else {
+                    format!("{} · {}", m.source, m.version)
+                };
+                theme::text_in(
+                    ui,
+                    Rect::from_min_size(text.min + vec2(0.0, 30.0), vec2(text.width(), 18.0)),
+                    &subtitle,
+                    theme::regular(8.5),
+                    theme::MUTED,
+                    HAlign::Left,
+                );
+                if response.clicked() {
+                    clicked = Some(i);
+                }
+                if response.drag_started() {
+                    drag_start = Some(i);
+                }
+            }
+        });
+        self.order_scroll.observe(scroll.state.clamped_offset().y);
         if let Some(i) = clicked {
             self.order_selected = Some(i);
         }
@@ -798,29 +810,50 @@ impl App {
             );
             if pointer.y < viewport.top() + 22.0 {
                 ui.ctx().request_repaint();
-                scroll_by(ui, "load-order", -6.0);
+                self.order_scroll.nudge(-6.0);
             } else if pointer.y > viewport.bottom() - 22.0 {
                 ui.ctx().request_repaint();
-                scroll_by(ui, "load-order", 6.0);
+                self.order_scroll.nudge(6.0);
             }
         }
         if ui.input(|i| i.pointer.any_released())
             && let Some(Drag::Preset(source)) = self.drag.take()
             && viewport.expand2(vec2(0.0, 30.0)).contains(pointer)
-            && let Some(new) =
-                crate::organization::reorder_preset(&mut self.state.presets[index], source, slot)
+            && let Some(new) = self.workspace.reorder(index, source, slot)
         {
-            if new != source {
-                self.mark_dirty();
-            }
+            self.after_edit();
             self.order_selected = Some(new);
         }
     }
 }
 
-/// Nudge a named scroll area by `delta` points.
-pub(super) fn scroll_by(ui: &Ui, _salt: &str, delta: f32) {
-    ui.ctx().input_mut(|i| i.smooth_scroll_delta.y -= delta);
+/// Drag auto-scroll for one scroll area. A nudge requested while handling a drag
+/// is applied to that pane only, before it lays out on the next frame.
+#[derive(Default)]
+pub struct EdgeScroll {
+    offset: f32,
+    pending: f32,
+}
+
+impl EdgeScroll {
+    pub fn nudge(&mut self, delta: f32) {
+        self.pending += delta;
+    }
+
+    /// The offset to force this frame, if a nudge is pending.
+    pub fn take_target(&mut self) -> Option<f32> {
+        if self.pending == 0.0 {
+            return None;
+        }
+        let target = (self.offset + self.pending).max(0.0);
+        self.pending = 0.0;
+        Some(target)
+    }
+
+    /// Record the offset the scroll area actually used.
+    pub fn observe(&mut self, offset: f32) {
+        self.offset = offset;
+    }
 }
 
 pub(super) fn empty_state(ui: &Ui, rect: Rect, title: &str, description: &str) {
@@ -845,4 +878,23 @@ pub(super) fn empty_state(ui: &Ui, rect: Rect, title: &str, description: &str) {
         theme::MUTED,
         true,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EdgeScroll;
+
+    #[test]
+    fn edge_scroll_applies_once_to_its_own_pane() {
+        let (mut library, mut order) = (EdgeScroll::default(), EdgeScroll::default());
+        library.observe(100.0);
+        order.observe(40.0);
+        library.nudge(8.0);
+        library.nudge(8.0);
+        assert_eq!(library.take_target(), Some(116.0));
+        assert_eq!(library.take_target(), None, "applied once");
+        assert_eq!(order.take_target(), None, "the other pane is untouched");
+        order.nudge(-60.0);
+        assert_eq!(order.take_target(), Some(0.0), "never above the top");
+    }
 }

@@ -1,6 +1,7 @@
 //! `--self-test`: end-to-end checks of scanning, presets, launch arguments and
 //! custom listings against temporary fixtures. Never starts the game.
 
+use crate::catalog::Catalog;
 use crate::launcher;
 use crate::library;
 use crate::model::{self, AppState, ListingDetails, ListingOverrides, Mod, Preset, Settings};
@@ -11,22 +12,42 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-pub fn run() -> i32 {
+pub fn run(storage: &crate::storage::Storage) -> i32 {
+    run_to(&storage.report("self-test-results.txt"))
+}
+
+/// Run every check and write the results. Nonzero when a check fails or the
+/// results cannot be written.
+pub fn run_to(results_file: &Path) -> i32 {
     let mut results = Vec::new();
     let outcome = checks(&mut results);
     if let Err(e) = &outcome {
         results.push(format!("FAIL: {e}"));
     }
-    let _ = fs::write(
-        util::base_dir().join("self-test-results.txt"),
-        results.join("\n") + "\n",
-    );
-    if outcome.is_ok() { 0 } else { 1 }
+    let written = fs::write(results_file, results.join("\n") + "\n").is_ok();
+    if outcome.is_ok() && written { 0 } else { 1 }
 }
 
-fn write(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
+/// Temporary fixture folder, removed when the checks finish or fail.
+struct Fixture(PathBuf);
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write(path: &Path, text: &str) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("Fixture {} could not be written: {e}", path.display());
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(fail)?;
+    }
+    fs::write(path, text).map_err(fail)
+}
+
+fn create_dir(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(path)
+        .map_err(|e| format!("Fixture {} could not be created: {e}", path.display()))
 }
 
 pub fn checks(results: &mut Vec<String>) -> Result<(), String> {
@@ -38,12 +59,13 @@ pub fn checks(results: &mut Vec<String>) -> Result<(), String> {
             Err(name.to_string())
         }
     };
-    let folder: PathBuf =
-        std::env::temp_dir().join(format!("EmpireModManager-selftest-{}", util::new_id()));
+    let fixture =
+        Fixture(std::env::temp_dir().join(format!("EmpireModManager-selftest-{}", util::new_id())));
+    let folder = fixture.0.clone();
     let game = folder.join("Game");
     let workshop = folder.join("workshop").join("content").join("32470");
-    write(&game.join("corruption").join("StarWarsG.exe"), "");
-    write(&game.join("GameData").join("StarWarsG.exe"), "");
+    write(&game.join("corruption").join("StarWarsG.exe"), "")?;
+    write(&game.join("GameData").join("StarWarsG.exe"), "")?;
     let local = game
         .join("corruption")
         .join("Mods")
@@ -51,8 +73,8 @@ pub fn checks(results: &mut Vec<String>) -> Result<(), String> {
     write(
         &local.join("Data").join("XML").join("a.xml"),
         &"x".repeat(1024),
-    );
-    write(&local.join("Data").join("b.txt"), &"y".repeat(1024));
+    )?;
+    write(&local.join("Data").join("b.txt"), &"y".repeat(1024))?;
     write(
         &game
             .join("GameData")
@@ -61,18 +83,18 @@ pub fn checks(results: &mut Vec<String>) -> Result<(), String> {
             .join("Data")
             .join("x.txt"),
         "x",
-    );
+    )?;
     let main = workshop.join("123456");
-    write(&main.join("Data").join("x.txt"), "x");
+    write(&main.join("Data").join("x.txt"), "x")?;
     write(
         &main.join("modinfo.json"),
         "{ \"name\": \"Main mod\", \"version\": \"2.0\", // comment\n \"summary\": \"Base\", }",
-    );
+    )?;
     let broken = workshop.join("777");
-    write(&broken.join("Data").join("x.txt"), "x");
-    write(&broken.join("modinfo.json"), "{ not json");
-    fs::create_dir_all(workshop.join("888")).unwrap(); // no Data folder
-    fs::create_dir_all(workshop.join("not-an-id").join("Data")).unwrap();
+    write(&broken.join("Data").join("x.txt"), "x")?;
+    write(&broken.join("modinfo.json"), "{ not json")?;
+    create_dir(&workshop.join("888"))?; // no Data folder
+    create_dir(&workshop.join("not-an-id").join("Data"))?;
 
     let workshop_text = workshop.to_string_lossy().to_string();
     let settings = Settings {
@@ -198,7 +220,7 @@ pub fn checks(results: &mut Vec<String>) -> Result<(), String> {
         backup.presets[0].name == "Test fleet",
         "Retain previous save as backup",
     )?;
-    write(&data.join("corrupt.json"), "{ \"Presets\": [ null ] }");
+    write(&data.join("corrupt.json"), "{ \"Presets\": [ null ] }")?;
     check(
         model::load_state(&data.join("corrupt.json")).is_err(),
         "Corrupt preset files are reported, never replaced",
@@ -208,16 +230,16 @@ pub fn checks(results: &mut Vec<String>) -> Result<(), String> {
     write(
         &data.join("workshop-names.json"),
         r#"{"123456":{"Title":"Steam fleet title","CheckedAt":"2026-01-01T00:00:00+00:00","ReleasedAt":"2026-01-02T12:00:00+00:00","ReleaseChecked":true}}"#,
-    );
-    let names = WorkshopNames::load(data.join("workshop-names.json"));
-    let mut library_mods = library::scan(&settings).mods;
-    names.apply(&mut library_mods);
-    check(
-        find(&library_mods, "Steam fleet title").is_some_and(|m| m.workshop_updated_utc.is_some()),
-        "Cached Workshop titles and dates apply",
     )?;
-    let mut listings = ListingOverrides::load(data.join("listings.json"))?;
-    listings.set(
+    let names = WorkshopNames::load(data.join("workshop-names.json"));
+    let mut catalog = Catalog::new(ListingOverrides::load(data.join("listings.json"))?);
+    catalog.replace(library::scan(&settings), &names);
+    check(
+        find(catalog.entries(), "Steam fleet title")
+            .is_some_and(|m| m.workshop_updated_utc.is_some() && m.version == "2.0"),
+        "Cached Workshop titles and dates apply over modinfo",
+    )?;
+    catalog.set_override(
         &main.to_string_lossy(),
         Some(ListingDetails {
             name: " My custom fleet ".into(),
@@ -226,12 +248,12 @@ pub fn checks(results: &mut Vec<String>) -> Result<(), String> {
         }),
     )?;
     let mut presets = loaded.presets.clone();
-    listings.refresh(&mut library_mods, &mut presets);
+    presets[0].refresh_display(&catalog);
     check(
-        find(&library_mods, "My custom fleet")
+        find(catalog.entries(), "My custom fleet")
             .is_some_and(|m| m.version.is_empty() && m.mod_type == "Main mod")
             && presets[0].mods[1].name == "My custom fleet",
-        "Custom listings apply to the library and existing presets",
+        "Custom listings win over Workshop metadata in the library and existing presets",
     )?;
     let reloaded = ListingOverrides::load(data.join("listings.json"))?;
     check(
@@ -250,25 +272,30 @@ pub fn checks(results: &mut Vec<String>) -> Result<(), String> {
             .contains("Main mod"),
         "Custom labels leave installed metadata unchanged",
     )?;
-    listings.set(&main.to_string_lossy(), None)?;
-    let mut rescanned = library::scan(&settings).mods;
-    listings.refresh(&mut rescanned, &mut presets);
+    catalog.set_override(&main.to_string_lossy(), None)?;
+    presets[0].refresh_display(&catalog);
     check(
-        presets[0].mods[1].name == "Main mod" && presets[0].mods[1].version == "2.0",
+        presets[0].mods[1].name == "Steam fleet title" && presets[0].mods[1].version == "2.0",
         "Reset restores detected metadata in existing presets",
     )?;
 
     let mut org = Organization::load(data.join("organization.json"))?;
-    org.remember(&rescanned);
     let first = org.categories[0].id.clone();
-    org.move_mods(std::slice::from_ref(&sub_mod.path), &first, None, false)?;
+    org.move_mods(
+        std::slice::from_ref(&sub_mod.path),
+        &first,
+        None,
+        false,
+        catalog.entries(),
+    )?;
     let org = Organization::load(data.join("organization.json"))?;
     check(
         org.category_of(&sub_mod.path.to_uppercase()) == first,
         "Library organization persists",
     )?;
 
-    let _ = fs::remove_dir_all(&folder);
+    drop(fixture);
+    check(!folder.exists(), "Fixtures are removed")?;
     Ok(())
 }
 
@@ -279,5 +306,20 @@ mod tests {
         let mut results = Vec::new();
         let outcome = super::checks(&mut results);
         assert!(outcome.is_ok(), "{outcome:?}\n{}", results.join("\n"));
+    }
+
+    #[test]
+    fn results_are_written_or_reported() {
+        let scratch = std::env::temp_dir().join(format!("emm-st-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let file = scratch.join("self-test-results.txt");
+        assert_eq!(super::run_to(&file), 0);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("PASS:"));
+        // A results file that cannot be written makes the run fail.
+        assert_eq!(
+            super::run_to(&scratch.join("missing").join("results.txt")),
+            1
+        );
+        let _ = std::fs::remove_dir_all(scratch);
     }
 }

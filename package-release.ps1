@@ -26,9 +26,9 @@ try {
     $stage = Join-Path $work $name
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
-    & cargo test --release
+    & cargo test --locked --release
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
-    & cargo build --release
+    & cargo build --locked --release
     if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
     Copy-Item 'target\release\EmpireModManager.exe' -Destination $stage
     Copy-Item README.md, RELEASE-NOTES.md -Destination $stage
@@ -59,15 +59,20 @@ try {
     Copy-Item -LiteralPath $verified -Destination $checks -Recurse
     $checkList = @('--self-test')
     if ($SkipSmokeTest) { Write-Host 'Skipping --smoke-test (no OpenGL on this machine).' } else { $checkList += '--smoke-test' }
+    # Each check writes its own results file; show it (and any error log) on failure.
+    $resultFiles = @{ '--self-test' = 'self-test-results.txt'; '--smoke-test' = 'smoke-test-results.txt' }
     foreach ($check in $checkList) {
         Write-Host "Running $check..."
         $process = Start-Process -FilePath (Join-Path $checks 'EmpireModManager.exe') -ArgumentList $check -WorkingDirectory $checks -PassThru
         if (-not $process.WaitForExit(120000)) { $process.Kill(); throw "$check timed out." }
+        $results = Join-Path $checks $resultFiles[$check]
         if ($process.ExitCode -ne 0) {
-            $errorLog = Join-Path $checks 'error.log'
-            if (Test-Path -LiteralPath $errorLog) { Write-Host (Get-Content -LiteralPath $errorLog -Raw) }
+            foreach ($log in @($results, (Join-Path $checks 'error.log'))) {
+                if (Test-Path -LiteralPath $log) { Write-Host "--- $(Split-Path -Leaf $log)"; Write-Host (Get-Content -LiteralPath $log -Raw) }
+            }
             throw "$check failed with exit code $($process.ExitCode); inspect $checks"
         }
+        if (-not (Test-Path -LiteralPath $results)) { throw "$check passed but wrote no $($resultFiles[$check])." }
         Write-Host "$check passed."
     }
     $archive = Join-Path $releaseRoot "$name.zip"

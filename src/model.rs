@@ -3,16 +3,13 @@
 //! The JSON layout (PascalCase property names) matches the original .NET
 //! application so existing `data` folders keep working after the port.
 
-use crate::util::{self, path_key};
+use crate::util::{self, ModKey};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-pub const FOC: &str = "FoC";
-pub const EAW: &str = "EaW";
-pub const LOCAL: &str = "Local";
-pub const WORKSHOP: &str = "Workshop";
+pub use crate::game::{EAW, FOC, LOCAL, WORKSHOP};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
@@ -32,6 +29,9 @@ pub struct Mod {
     pub workshop_details_loaded: bool,
     pub file_details_loaded: bool,
     pub summary: String,
+    /// Some files could not be measured, so `size_bytes` is a lower bound.
+    #[serde(skip)]
+    pub size_partial: bool,
 }
 
 impl Default for Mod {
@@ -50,6 +50,7 @@ impl Default for Mod {
             workshop_details_loaded: false,
             file_details_loaded: false,
             summary: String::new(),
+            size_partial: false,
         }
     }
 }
@@ -101,15 +102,43 @@ impl Preset {
     /// Insert mods above the existing load order, skipping duplicates and keeping
     /// the order of the inserted group.
     pub fn add_mods_to_top(&mut self, mods: &[Mod]) -> usize {
-        let mut known: HashSet<String> = self.mods.iter().map(|m| m.path.to_lowercase()).collect();
+        let mut known: HashSet<ModKey> = self.mods.iter().map(|m| ModKey::new(&m.path)).collect();
         let additions: Vec<Mod> = mods
             .iter()
-            .filter(|m| known.insert(m.path.to_lowercase()))
+            .filter(|m| known.insert(ModKey::new(&m.path)))
             .cloned()
             .collect();
         let count = additions.len();
         self.mods.splice(0..0, additions);
         count
+    }
+
+    /// Copy the current display fields of installed mods into this preset's
+    /// entries. Unmatched entries keep their saved labels (or their override),
+    /// and paths and load order never change.
+    pub fn refresh_display(&mut self, catalog: &crate::catalog::Catalog) {
+        for m in self.mods.iter_mut() {
+            if let Some(current) = catalog.get(&m.path) {
+                m.name = current.name.clone();
+                m.version = current.version.clone();
+                m.mod_type = current.mod_type.clone();
+            } else if let Some(custom) = catalog.override_for(&m.path) {
+                m.name = custom.name.clone();
+                m.version = custom.version.clone();
+                m.mod_type = custom.mod_type.clone();
+            }
+        }
+    }
+
+    /// Add only mods for this preset's edition, above the existing load order.
+    /// Entries already saved for another edition are left for the user to resolve.
+    pub fn add_compatible_to_top(&mut self, mods: &[Mod]) -> usize {
+        let compatible: Vec<Mod> = mods
+            .iter()
+            .filter(|m| m.game == self.game)
+            .cloned()
+            .collect();
+        self.add_mods_to_top(&compatible)
     }
 }
 
@@ -121,76 +150,41 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Find the game and Workshop folders from Steam's registry entry,
-    /// `libraryfolders.vdf` and conventional `SteamLibrary` folders.
+    /// Find the game and Workshop folders on this machine through Steam.
     pub fn detect() -> Settings {
-        let mut libraries: Vec<String> = Vec::new();
-        let add = |libraries: &mut Vec<String>, path: String| {
-            if !libraries.iter().any(|l| util::eq_ignore_case(l, &path)) {
-                libraries.push(path);
-            }
-        };
-        if let Some(steam) = crate::platform::steam_path() {
-            add(&mut libraries, steam.clone());
-            let vdf = Path::new(&steam)
-                .join("steamapps")
-                .join("libraryfolders.vdf");
-            if let Ok(text) = std::fs::read_to_string(vdf) {
-                for path in parse_library_folders(&text) {
-                    add(&mut libraries, path);
-                }
-            }
-        }
-        for drive in crate::platform::fixed_drives() {
-            let candidate = format!("{drive}SteamLibrary");
-            if Path::new(&candidate).is_dir() {
-                add(&mut libraries, candidate);
-            }
-        }
-        let mut settings = Settings::default();
-        for library in libraries {
-            let steamapps = Path::new(&library).join("steamapps");
-            let game = steamapps.join("common").join("Star Wars Empire at War");
-            if game.is_dir() && settings.game_root.is_empty() {
-                settings.game_root = game.to_string_lossy().into();
-            }
-            let workshop = steamapps.join("workshop").join("content").join("32470");
-            if workshop.is_dir() {
-                settings
-                    .workshop_roots
-                    .push(workshop.to_string_lossy().into());
-            }
-        }
-        settings
+        crate::game::detect(&crate::game::SystemSteam)
     }
 }
 
-/// Extract `"path" "..."` values from Steam's `libraryfolders.vdf`.
-pub fn parse_library_folders(text: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut rest = text;
-    while let Some(index) = rest.find("\"path\"") {
-        rest = &rest[index + 6..];
-        let trimmed = rest.trim_start();
-        if let Some(value) = trimmed.strip_prefix('"')
-            && let Some(end) = value.find('"')
-        {
-            found.push(value[..end].replace("\\\\", "\\"));
-            rest = &value[end..];
-        }
-    }
-    found
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct AppState {
-    #[serde(default = "Settings::detect")]
     pub settings: Settings,
-    #[serde(default = "default_presets")]
     pub presets: Vec<Preset>,
-    #[serde(default)]
     pub selected_preset: i32,
+}
+
+/// `presets.json` as saved. A file without settings gets detected folders, but
+/// only through `parse_state`, so reading never runs Steam discovery implicitly.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct StoredState {
+    #[serde(default)]
+    settings: Option<Settings>,
+    #[serde(default = "default_presets")]
+    presets: Vec<Preset>,
+    #[serde(default)]
+    selected_preset: i32,
+}
+
+/// Read `presets.json` text; `detect` supplies folders only when none are saved.
+pub fn parse_state(text: &str, detect: impl FnOnce() -> Settings) -> serde_json::Result<AppState> {
+    let stored: StoredState = serde_json::from_str(text)?;
+    Ok(AppState {
+        settings: stored.settings.unwrap_or_else(detect),
+        presets: stored.presets,
+        selected_preset: stored.selected_preset,
+    })
 }
 
 fn default_presets() -> Vec<Preset> {
@@ -210,10 +204,6 @@ impl AppState {
     }
 }
 
-pub fn state_path() -> PathBuf {
-    util::data_path("presets.json")
-}
-
 pub fn load_state(path: &Path) -> Result<AppState, String> {
     if !path.exists() {
         return Ok(AppState::new_detected());
@@ -223,13 +213,13 @@ pub fn load_state(path: &Path) -> Result<AppState, String> {
     if text.trim().is_empty() || text.trim() == "null" {
         return Err("The preset file is empty.".into());
     }
-    serde_json::from_str(&text).map_err(|_| {
+    parse_state(&text, Settings::detect).map_err(|_| {
         "The preset file contains invalid data. Restore data/presets.json.bak.".to_string()
     })
 }
 
 pub fn save_state(state: &AppState, path: &Path) -> std::io::Result<()> {
-    util::write_json(state, path)
+    crate::storage::write_json(state, path)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
@@ -244,14 +234,10 @@ pub struct ListingDetails {
 pub struct ListingOverrides {
     file: PathBuf,
     /// lower-case key -> (full path as saved, details)
-    entries: BTreeMap<String, (String, ListingDetails)>,
+    entries: BTreeMap<ModKey, (String, ListingDetails)>,
 }
 
 impl ListingOverrides {
-    pub fn default_path() -> PathBuf {
-        util::data_path("listings.json")
-    }
-
     pub fn load(file: PathBuf) -> Result<Self, String> {
         let mut entries = BTreeMap::new();
         if file.exists() {
@@ -268,7 +254,7 @@ impl ListingOverrides {
                 if details.name.trim().is_empty() {
                     return Err(invalid());
                 }
-                entries.insert(path_key(&path), (path, details));
+                entries.insert(ModKey::new(&path), (path, details));
             }
         }
         Ok(Self { file, entries })
@@ -284,7 +270,7 @@ impl ListingOverrides {
         let full = util::full_path(mod_path);
         match details {
             None => {
-                updated.remove(&full.to_lowercase());
+                updated.remove(&ModKey::new(&full));
             }
             Some(d) => {
                 let clean = ListingDetails {
@@ -292,47 +278,19 @@ impl ListingOverrides {
                     version: d.version.trim().into(),
                     mod_type: d.mod_type.trim().into(),
                 };
-                updated.insert(full.to_lowercase(), (full, clean));
+                updated.insert(ModKey::new(&full), (full, clean));
             }
         }
         // Persist before changing the live catalog; failed saves leave labels intact.
         let serialisable: BTreeMap<&String, &ListingDetails> =
             updated.values().map(|(p, d)| (p, d)).collect();
-        util::write_json(&serialisable, &self.file).map_err(|e| e.to_string())?;
+        crate::storage::write_json(&serialisable, &self.file).map_err(|e| e.to_string())?;
         self.entries = updated;
         Ok(())
     }
 
     pub fn get(&self, mod_path: &str) -> Option<&ListingDetails> {
-        self.entries.get(&path_key(mod_path)).map(|(_, d)| d)
-    }
-
-    pub fn apply(&self, mods: &mut [Mod]) {
-        for m in mods {
-            if let Some(custom) = self.get(&m.path) {
-                m.name = custom.name.clone();
-                m.version = custom.version.clone();
-                m.mod_type = custom.mod_type.clone();
-            }
-        }
-    }
-
-    /// Apply custom labels to the library and copy current details into presets.
-    pub fn refresh(&self, library: &mut [Mod], presets: &mut [Preset]) {
-        self.apply(library);
-        let installed: std::collections::HashMap<String, &Mod> =
-            library.iter().map(|m| (path_key(&m.path), m)).collect();
-        for preset in presets.iter_mut() {
-            for m in preset.mods.iter_mut() {
-                if let Some(current) = installed.get(&path_key(&m.path)) {
-                    m.name = current.name.clone();
-                    m.version = current.version.clone();
-                    m.mod_type = current.mod_type.clone();
-                }
-            }
-            self.apply(&mut preset.mods);
-        }
-        library.sort_by(|a, b| util::cmp_ignore_case(&a.name, &b.name));
+        self.entries.get(&ModKey::new(mod_path)).map(|(_, d)| d)
     }
 }
 
@@ -352,7 +310,7 @@ mod tests {
       "WorkshopDetailsLoaded": true, "FileDetailsLoaded": false, "Summary": "", "Installed": false } ] } ],
   "SelectedPreset": 0
 }"#;
-        let state: AppState = serde_json::from_str(json).unwrap();
+        let state = parse_state(json, || panic!("saved settings are used")).unwrap();
         assert_eq!(state.settings.game_root, "C:\\Game");
         assert_eq!(state.presets[0].game, "EaW");
         assert!(state.presets[0].mods[0].last_updated_utc.is_some());
@@ -381,11 +339,68 @@ mod tests {
     }
 
     #[test]
-    fn library_folders() {
-        let vdf = "\"libraryfolders\"\n{\n \"0\"\n {\n  \"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n }\n \"1\" { \"path\" \"E:\\\\SteamLibrary\" }\n}";
-        assert_eq!(
-            parse_library_folders(vdf),
-            ["C:\\Program Files (x86)\\Steam", "E:\\SteamLibrary"]
+    fn legacy_duplicate_entries_survive_load_and_block_new_spellings() {
+        let json = r#"{ "Settings": { "GameRoot": "C:\\Game", "WorkshopRoots": [] },
+  "Presets": [ { "Name": "Old", "Game": "FoC", "Mods": [
+      { "Name": "A", "Path": "C:\\Mods\\A" },
+      { "Name": "A again", "Path": "c:/mods/a/" } ] } ],
+  "SelectedPreset": 0 }"#;
+        let mut state = parse_state(json, Settings::default).unwrap();
+        let preset = &mut state.presets[0];
+        assert_eq!(preset.mods.len(), 2, "saved duplicates are not dropped");
+        let spelled = Mod {
+            path: r"C:\Mods\.\A".into(),
+            name: "A".into(),
+            ..Mod::default()
+        };
+        assert_eq!(preset.add_mods_to_top(&[spelled]), 0);
+        assert_eq!(preset.mods.len(), 2);
+    }
+
+    #[test]
+    fn missing_settings_are_detected_only_on_explicit_load() {
+        let detected = Settings {
+            game_root: r"D:\Steam\Game".into(),
+            workshop_roots: vec![],
+        };
+        let state = parse_state(r#"{ "Presets": [] }"#, || detected.clone()).unwrap();
+        assert_eq!(state.settings, detected);
+        assert!(state.presets.is_empty());
+        let state = parse_state("{}", Settings::default).unwrap();
+        assert_eq!(state.presets.len(), 1, "a default preset is created");
+        assert!(
+            parse_state("{ \"Presets\": 5 }", || panic!(
+                "invalid files never detect"
+            ))
+            .is_err()
         );
+    }
+
+    #[test]
+    fn add_enforces_the_edition() {
+        let m = |p: &str, game: &str| Mod {
+            path: p.into(),
+            name: p.into(),
+            game: game.into(),
+            ..Mod::default()
+        };
+        let mut preset = Preset {
+            game: EAW.into(),
+            mods: vec![m("C:\\saved-foc", FOC)],
+            ..Preset::default()
+        };
+        let added =
+            preset.add_compatible_to_top(&[m("C:\\a", EAW), m("C:\\b", FOC), m("C:\\c", EAW)]);
+        assert_eq!(added, 2);
+        let order: Vec<_> = preset.mods.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(
+            order,
+            ["C:\\a", "C:\\c", "C:\\saved-foc"],
+            "wrong-edition entry kept"
+        );
+        preset.game = FOC.into();
+        assert_eq!(preset.add_compatible_to_top(&[m("C:\\a", EAW)]), 0);
+        assert_eq!(preset.add_compatible_to_top(&[m("C:\\b", FOC)]), 1);
+        assert_eq!(preset.mods[0].path, "C:\\b");
     }
 }

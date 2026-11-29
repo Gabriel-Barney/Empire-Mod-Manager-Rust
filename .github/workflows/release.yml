@@ -14,19 +14,27 @@ jobs:
     defaults:
       run:
         shell: pwsh
+    env:
+      # The tag is data: it reaches scripts only through this variable, never by
+      # template expansion into script text.
+      RELEASE_TAG: ${{ github.ref_name }}
     steps:
       - name: Check out source
         uses: actions/checkout@v5
 
       - name: Install Rust
         run: |
-          rustup toolchain install stable --profile minimal
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
 
       - name: Check tag matches Cargo.toml version
-        run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          if ("${{ github.ref_name }}".TrimStart('v') -ne $version) { throw "Tag ${{ github.ref_name }} does not match Cargo.toml version $version." }
+        run: ./scripts/check-release-tag.ps1 -Tag $env:RELEASE_TAG
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --locked --release --all-targets -- -D warnings
 
       - name: Build, test, and package
         run: ./package-release.ps1 -SkipSmokeTest
@@ -35,5 +43,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $tag = $env:RELEASE_TAG
           $assets = Get-ChildItem releases/EmpireModManager-*-win-x64.zip, releases/EmpireModManager-*-win-x64.zip.sha256
-          gh release create "${{ github.ref_name }}" $assets.FullName --title "Empire Mod Manager ${{ github.ref_name }}" --notes-file RELEASE-NOTES.md
+          $arguments = @('release', 'create', $tag) + $assets.FullName + @('--title', "Empire Mod Manager $tag", '--notes-file', 'RELEASE-NOTES.md')
+          & gh @arguments
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE." }

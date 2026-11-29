@@ -4,9 +4,8 @@ use super::theme::{self, Tone};
 use super::{App, RowKey, TITLE};
 use crate::model::{ListingDetails, Mod, Settings};
 use crate::updater::{self, UpdateError, UpdateRelease};
-use crate::util::{self, path_key};
+use crate::util::ModKey;
 use egui::{Id, RichText, Ui, vec2};
-use std::path::Path;
 
 pub struct UpdatesState {
     pub release: Option<UpdateRelease>,
@@ -57,6 +56,7 @@ impl UpdatesState {
                 self.message = "Couldn't check for updates. Please try again later.".into();
                 self.notes = e;
             }
+            Err(UpdateError::Cancelled) => self.show_release(),
         }
     }
 }
@@ -336,7 +336,11 @@ impl App {
                 });
                 save |= ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if save {
-                    match self.org.rename(id.as_deref(), name) {
+                    let result = match id.as_deref() {
+                        Some(id) => self.org.rename(id, name),
+                        None => self.org.create(name),
+                    };
+                    match result {
                         Ok(()) => {
                             self.status = "Category saved.".into();
                             return Outcome::Close;
@@ -432,31 +436,10 @@ impl App {
             cancel = theme::button(ui, "Cancel", Tone::Normal, true).clicked();
         });
         if apply {
-            let root = util::full_path(game);
-            let exe = |folder: &str| {
-                Path::new(&root)
-                    .join(folder)
-                    .join("StarWarsG.exe")
-                    .is_file()
-            };
-            if root.is_empty() || (!exe("corruption") && !exe("GameData")) {
-                self.error_after(
-                    "Check folders",
-                    "Choose the game root containing corruption or GameData with StarWarsG.exe.",
-                );
+            if let Err(e) = self.workspace.apply_folders(game, workshop) {
+                self.error_after("Check folders", &e);
                 return Outcome::Keep;
             }
-            let mut roots: Vec<String> = Vec::new();
-            for line in workshop.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                let full = util::full_path(line);
-                if !roots.iter().any(|r| util::eq_ignore_case(r, &full)) {
-                    roots.push(full);
-                }
-            }
-            self.state.settings = Settings {
-                game_root: root,
-                workshop_roots: roots,
-            };
             self.mark_dirty();
             self.scan();
             return Outcome::Close;
@@ -538,23 +521,28 @@ impl App {
                 version: version.clone(),
                 mod_type: mod_type.clone(),
             });
-            match self.listings.set(path, details) {
+            // Persists first; the label changes without scanning or touching mod files.
+            match self.catalog.set_override(path, details) {
                 Ok(()) => {
-                    self.scan();
-                    self.selection = vec![RowKey::Mod(path_key(path))];
+                    self.refresh_presets();
+                    self.selection = vec![RowKey::Mod(ModKey::new(path))];
                     self.status = if save {
                         "Custom name and version saved."
                     } else {
                         "Detected name and version restored."
                     }
                     .to_string()
-                        + if self.dirty {
+                        + if self.workspace.is_dirty() {
                             " · Preset changes are still unsaved."
                         } else {
                             ""
                         };
                 }
-                Err(e) => self.error_after("Edit mod listing", &e),
+                Err(e) => {
+                    // Keep the draft open under the error so nothing typed is lost.
+                    self.error_after("Edit mod listing", &e);
+                    return Outcome::Keep;
+                }
             }
             return Outcome::Close;
         }
@@ -635,7 +623,7 @@ impl App {
         {
             let previous = self.update_prefs.check_on_launch;
             self.update_prefs.check_on_launch = check;
-            if let Err(e) = self.update_prefs.save() {
+            if let Err(e) = self.update_prefs.save(&self.storage.updates()) {
                 self.update_prefs.check_on_launch = previous;
                 state.message = format!("Couldn't save the update preference: {e}");
             }
@@ -671,16 +659,54 @@ impl App {
         if close { Outcome::Close } else { Outcome::Keep }
     }
 
-    /// Present an error raised while a dialog was open.
+    /// Present an error raised while a dialog was open; when messages close, the
+    /// dialogs beneath them return in order.
     pub(super) fn flush_pending_error(&mut self) {
         if let Some((heading, text)) = self.pending_error.take() {
-            self.stacked = self.dialog.take();
-            self.dialog = Some(Dialog::message(&heading, text));
+            present(
+                &mut self.dialog,
+                &mut self.stacked,
+                Dialog::message(&heading, text),
+            );
         }
-        if self.dialog.is_none()
-            && let Some(previous) = self.stacked.take()
-        {
-            self.dialog = Some(previous);
+        restore(&mut self.dialog, &mut self.stacked);
+    }
+}
+
+/// Show `message` above the current dialog, which waits on `stack`.
+fn present<D>(current: &mut Option<D>, stack: &mut Vec<D>, message: D) {
+    if let Some(previous) = current.take() {
+        stack.push(previous);
+    }
+    *current = Some(message);
+}
+
+/// Once nothing is shown, bring back the most recently covered dialog.
+fn restore<D>(current: &mut Option<D>, stack: &mut Vec<D>) {
+    if current.is_none() {
+        *current = stack.pop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_stack_above_the_draft_and_unwind() {
+        let (mut current, mut stack) = (Some("draft"), Vec::new());
+        present(&mut current, &mut stack, "first error");
+        present(&mut current, &mut stack, "second error");
+        assert_eq!(current, Some("second error"));
+        for expected in ["first error", "draft"] {
+            current = None; // The user dismisses the message.
+            restore(&mut current, &mut stack);
+            assert_eq!(current, Some(expected));
         }
+        restore(&mut current, &mut stack);
+        assert_eq!(current, Some("draft"), "a shown dialog is left alone");
+        current = None;
+        restore(&mut current, &mut stack);
+        assert_eq!(current, None);
     }
 }
