@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "empire-mod-manager"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "chrono",
  "eframe",
