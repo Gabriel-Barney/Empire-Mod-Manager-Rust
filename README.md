@@ -69,17 +69,24 @@ checksum, manifest and executable version all match.
 
 | File | Contents |
 | --- | --- |
-| `src/model.rs` | Mods, presets, settings detection, preset storage, custom listings |
+| `src/game.rs` | Game editions, folder layout, executable name, Steam discovery |
+| `src/storage.rs` | Storage location, hardened JSON saves, cross-process file locks |
+| `src/model.rs` | Mods, presets, settings, preset files, custom listings |
 | `src/library.rs` | Mod scanning, file sizes/dates |
-| `src/launcher.rs` | Launch command building |
-| `src/organization.rs` | Categories and preset reordering |
+| `src/catalog.rs` | Discovered mods with resolved metadata and availability |
+| `src/projection.rs` | Library rows: search, categories, column sorting with natural version order |
+| `src/organization.rs` | Library categories and their order |
+| `src/workspace.rs` | Presets being edited, unsaved changes, launch |
+| `src/launcher.rs` | Launch command building and process start |
 | `src/workshop.rs` | Steam Workshop name/date lookup and cache |
-| `src/sorting.rs` | Column sorting with natural version order |
 | `src/prefs.rs` | Column, window and update preferences |
 | `src/updater.rs` | GitHub release check, download, verification, install and rollback |
 | `src/platform.rs` | Windows API wrappers (registry, drives, processes, shell, version resources, DWM) |
 | `src/selftest.rs` | `--self-test` |
-| `src/ui/` | egui interface: theme, panels, library table, dialogs |
+| `src/ui/` | egui interface: theme, panels, library table, dialogs, update flow |
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the checks and compatibility rules and [docs/glossary.md](docs/glossary.md)
+for terms.
 
 ## License
 

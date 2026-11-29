@@ -1,7 +1,8 @@
 //! Discovery of installed local and Workshop mods.
 
-use crate::model::{EAW, FOC, LOCAL, Mod, Settings, WORKSHOP};
-use crate::util::{self, full_path};
+use crate::game::{GameEdition, ModSource, WORKSHOP_EDITION};
+use crate::model::{Mod, Settings};
+use crate::util::{self, ModKey, full_path};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -18,30 +19,24 @@ pub struct ScanResult {
 pub fn scan(settings: &Settings) -> ScanResult {
     let mut mods = Vec::new();
     let mut warnings = Vec::new();
-    let mut roots: Vec<(String, &str, &str)> = Vec::new();
+    let mut roots: Vec<(String, ModSource, GameEdition)> = Vec::new();
     if !settings.game_root.trim().is_empty() {
         let root = Path::new(&settings.game_root);
-        roots.push((
-            root.join("corruption")
-                .join("Mods")
-                .to_string_lossy()
-                .into(),
-            LOCAL,
-            FOC,
-        ));
-        roots.push((
-            root.join("GameData").join("Mods").to_string_lossy().into(),
-            LOCAL,
-            EAW,
-        ));
+        for edition in GameEdition::ALL {
+            roots.push((
+                edition.mods_folder(root).to_string_lossy().into(),
+                ModSource::Local,
+                edition,
+            ));
+        }
     }
     for workshop in &settings.workshop_roots {
-        roots.push((workshop.clone(), WORKSHOP, FOC));
+        roots.push((workshop.clone(), ModSource::Workshop, WORKSHOP_EDITION));
     }
     let mut seen = HashSet::new();
     for (root, source, game) in roots {
         if !Path::new(&root).is_dir() {
-            if source == WORKSHOP {
+            if source == ModSource::Workshop {
                 warnings.push(format!("Folder unavailable: {root}"));
             }
             continue;
@@ -61,14 +56,15 @@ pub fn scan(settings: &Settings) -> ScanResult {
         folders.sort();
         for folder in folders {
             let path = full_path(&folder.to_string_lossy());
-            if !seen.insert(path.to_lowercase()) {
+            if !seen.insert(ModKey::new(&path)) {
                 continue;
             }
             let id = folder
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if source == WORKSHOP && !util::is_digits(&id) {
+            let workshop = source == ModSource::Workshop;
+            if workshop && !util::is_digits(&id) {
                 continue;
             }
             if !Path::new(&path).join("Data").is_dir() {
@@ -77,7 +73,7 @@ pub fn scan(settings: &Settings) -> ScanResult {
                 ));
                 continue;
             }
-            let fallback = if source == WORKSHOP {
+            let fallback = if workshop {
                 format!("Workshop {id}")
             } else {
                 id.clone()
@@ -85,13 +81,9 @@ pub fn scan(settings: &Settings) -> ScanResult {
             let mut m = Mod {
                 name: fallback.clone(),
                 path: path.clone(),
-                source: source.into(),
-                game: game.into(),
-                workshop_id: if source == WORKSHOP {
-                    id.clone()
-                } else {
-                    String::new()
-                },
+                source: source.code().into(),
+                game: game.code().into(),
+                workshop_id: if workshop { id.clone() } else { String::new() },
                 ..Mod::default()
             };
             let metadata = Path::new(&path).join("modinfo.json");
@@ -105,7 +97,7 @@ pub fn scan(settings: &Settings) -> ScanResult {
                         m.summary = read_string(&json, "summary").unwrap_or_default();
                         if let Some(data) = json.get("steamdata").filter(|d| d.is_object())
                             && m.name == fallback
-                            && source == WORKSHOP
+                            && workshop
                             && let Some(title) = read_string(data, "title")
                         {
                             m.name = title;
@@ -131,11 +123,26 @@ fn read_metadata(path: &Path) -> Result<serde_json::Value, String> {
     Ok(value)
 }
 
+/// A non-blank string property, without surrounding whitespace.
 fn read_string(json: &serde_json::Value, name: &str) -> Option<String> {
     json.get(name)
         .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// How completely a mod folder could be measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailsStatus {
+    /// Every file was measured.
+    Complete,
+    /// Some entries could not be read; the size is a lower bound.
+    Partial,
+    /// The folder itself could not be read.
+    Unavailable,
+    /// The scan was superseded or the application is closing.
+    Cancelled,
 }
 
 /// Total installed bytes and newest modification time, skipping links/junctions.
@@ -143,59 +150,115 @@ fn read_string(json: &serde_json::Value, name: &str) -> Option<String> {
 pub struct FileDetails {
     pub size_bytes: Option<i64>,
     pub updated_utc: Option<DateTime<Utc>>,
+    pub status: DetailsStatus,
 }
 
 pub fn read_file_details(path: &str, cancel: &AtomicBool) -> FileDetails {
-    fn walk(
-        dir: &Path,
-        size: &mut i64,
-        updated: &mut Option<DateTime<Utc>>,
-        cancel: &AtomicBool,
-    ) -> std::io::Result<()> {
-        for entry in std::fs::read_dir(dir)? {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(std::io::Error::other("cancelled"));
+    struct Walk<'a> {
+        size: i64,
+        updated: Option<DateTime<Utc>>,
+        skipped: bool,
+        cancel: &'a AtomicBool,
+    }
+    struct Cancelled;
+    impl Walk<'_> {
+        fn file(&mut self, metadata: &std::fs::Metadata) {
+            match self.size.checked_add(metadata.len() as i64) {
+                Some(size) => self.size = size,
+                None => self.skipped = true,
             }
-            let entry = entry?;
-            let metadata = std::fs::symlink_metadata(entry.path())?;
-            if crate::platform::is_reparse_point(&metadata) {
-                continue;
+            match metadata.modified() {
+                Ok(modified) => {
+                    let modified: DateTime<Utc> = modified.into();
+                    if self.updated.is_none_or(|u| modified > u) {
+                        self.updated = Some(modified);
+                    }
+                }
+                Err(_) => self.skipped = true,
             }
-            if metadata.is_dir() {
-                walk(&entry.path(), size, updated, cancel)?;
-            } else {
-                *size = size
-                    .checked_add(metadata.len() as i64)
-                    .ok_or_else(|| std::io::Error::other("overflow"))?;
-                let modified: DateTime<Utc> = metadata.modified()?.into();
-                if updated.is_none_or(|u| modified > u) {
-                    *updated = Some(modified);
+        }
+        /// Unreadable entries below the root are skipped and make the result partial.
+        fn dir(&mut self, dir: &Path) -> Result<(), Cancelled> {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                self.skipped = true;
+                return Ok(());
+            };
+            for entry in entries {
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Err(Cancelled);
+                }
+                let Ok(entry) = entry else {
+                    self.skipped = true;
+                    continue;
+                };
+                let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+                    self.skipped = true;
+                    continue;
+                };
+                if crate::platform::is_reparse_point(&metadata) {
+                    continue;
+                }
+                if metadata.is_dir() {
+                    self.dir(&entry.path())?;
+                } else {
+                    self.file(&metadata);
                 }
             }
+            Ok(())
         }
-        Ok(())
+    }
+    let unavailable = |status| FileDetails {
+        size_bytes: None,
+        updated_utc: None,
+        status,
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return unavailable(DetailsStatus::Cancelled);
     }
     let root = Path::new(path);
-    let mut size = 0i64;
-    let mut updated = None;
-    match walk(root, &mut size, &mut updated, cancel) {
-        Ok(()) => {
-            let updated = updated.or_else(|| {
-                std::fs::metadata(root)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .map(DateTime::<Utc>::from)
-            });
-            FileDetails {
-                size_bytes: Some(size),
-                updated_utc: updated,
-            }
-        }
-        Err(_) => FileDetails {
-            size_bytes: None,
-            updated_utc: None,
+    if std::fs::read_dir(root).is_err() {
+        return unavailable(DetailsStatus::Unavailable);
+    }
+    let mut walk = Walk {
+        size: 0,
+        updated: None,
+        skipped: false,
+        cancel,
+    };
+    if walk.dir(root).is_err() {
+        return unavailable(DetailsStatus::Cancelled);
+    }
+    let updated = walk.updated.or_else(|| {
+        std::fs::metadata(root)
+            .and_then(|m| m.modified())
+            .ok()
+            .map(DateTime::<Utc>::from)
+    });
+    FileDetails {
+        size_bytes: Some(walk.size),
+        updated_utc: updated,
+        status: if walk.skipped {
+            DetailsStatus::Partial
+        } else {
+            DetailsStatus::Complete
         },
     }
+}
+
+/// Measure each path in turn, checking `cancel` between mods.
+pub fn read_all_file_details(
+    paths: Vec<String>,
+    cancel: &AtomicBool,
+) -> Vec<(String, FileDetails)> {
+    let mut results = Vec::with_capacity(paths.len());
+    for path in paths {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let details = read_file_details(&path, cancel);
+        results.push((path, details));
+    }
+    results
 }
 
 pub fn size_text(bytes: Option<i64>) -> String {
@@ -227,5 +290,64 @@ mod tests {
         assert_eq!(size_text(Some(1536)), "1.5 KiB");
         assert_eq!(size_text(Some(1_234_567)), "1.18 MiB");
         assert_eq!(size_text(None), "Unavailable");
+    }
+
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch() -> Scratch {
+        let dir = std::env::temp_dir().join(format!("emm-lib-{}", util::new_id()));
+        std::fs::create_dir_all(dir.join("Data")).unwrap();
+        Scratch(dir)
+    }
+
+    #[test]
+    fn file_details_report_completeness() {
+        let dir = scratch();
+        std::fs::write(dir.0.join("Data").join("a.txt"), "12345").unwrap();
+        let path = dir.0.to_string_lossy().to_string();
+        let done = read_file_details(&path, &AtomicBool::new(false));
+        assert_eq!(
+            (done.size_bytes, done.status),
+            (Some(5), DetailsStatus::Complete)
+        );
+        let cancelled = read_file_details(&path, &AtomicBool::new(true));
+        assert_eq!(cancelled.status, DetailsStatus::Cancelled);
+        assert_eq!(cancelled.size_bytes, None);
+        let missing = read_file_details(&format!("{path}-missing"), &AtomicBool::new(false));
+        assert_eq!(missing.status, DetailsStatus::Unavailable);
+        // Cancellation between mods stops the batch.
+        assert!(read_all_file_details(vec![path.clone()], &AtomicBool::new(true)).is_empty());
+        assert_eq!(
+            read_all_file_details(vec![path], &AtomicBool::new(false)).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn metadata_strings_are_trimmed() {
+        let dir = scratch();
+        let workshop = dir.0.join("ws");
+        let item = workshop.join("42");
+        std::fs::create_dir_all(item.join("Data")).unwrap();
+        std::fs::write(
+            item.join("modinfo.json"),
+            "{ \"name\": \"  Spaced  \", \"version\": \" \", \"summary\": \" s \", }",
+        )
+        .unwrap();
+        let settings = Settings {
+            workshop_roots: vec![workshop.to_string_lossy().into()],
+            ..Settings::default()
+        };
+        let found = scan(&settings);
+        let m = &found.mods[0];
+        assert_eq!(
+            (m.name.as_str(), m.version.as_str(), m.summary.as_str()),
+            ("Spaced", "", "s")
+        );
     }
 }
