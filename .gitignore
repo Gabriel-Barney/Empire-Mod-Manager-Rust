@@ -1,0 +1,10 @@
+/target
+/.tools
+/releases
+/data
+/test-results
+*.png.tmp
+scan-report.json
+workshop-lookup-report.json
+error.log
+ui-preview.png
