@@ -191,7 +191,9 @@ pub fn read_file_details(path: &str, cancel: &AtomicBool) -> FileDetails {
                     self.skipped = true;
                     continue;
                 };
-                let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+                // On Windows this comes from the directory listing itself (no
+                // per-file open) and, like `symlink_metadata`, does not follow links.
+                let Ok(metadata) = entry.metadata() else {
                     self.skipped = true;
                     continue;
                 };
