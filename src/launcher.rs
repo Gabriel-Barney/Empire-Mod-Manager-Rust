@@ -228,7 +228,15 @@ pub mod tests {
         assert!(status.success());
         let recorded = std::fs::read_to_string(&output).unwrap();
         let recorded: Vec<&str> = recorded.lines().collect();
-        assert_eq!(recorded[0], working.to_string_lossy());
+        // Compare the folders, not their spellings: TEMP may be an 8.3 short path
+        // (CI runners use C:\Users\RUNNER~1) while PowerShell reports the long one.
+        assert_eq!(
+            std::fs::canonicalize(recorded[0]).unwrap(),
+            std::fs::canonicalize(&working).unwrap(),
+            "{} vs {}",
+            recorded[0],
+            working.display()
+        );
         assert_eq!(
             &recorded[1..],
             arguments.iter().map(String::as_str).collect::<Vec<_>>()
