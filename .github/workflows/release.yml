@@ -16,7 +16,7 @@ jobs:
         shell: pwsh
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Rust
         run: |
@@ -29,7 +29,7 @@ jobs:
           if ("${{ github.ref_name }}".TrimStart('v') -ne $version) { throw "Tag ${{ github.ref_name }} does not match Cargo.toml version $version." }
 
       - name: Build, test, and package
-        run: ./package-release.ps1
+        run: ./package-release.ps1 -SkipSmokeTest
 
       - name: Publish release assets
         env:

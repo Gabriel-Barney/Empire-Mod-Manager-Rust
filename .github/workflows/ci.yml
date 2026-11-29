@@ -19,7 +19,7 @@ jobs:
         shell: pwsh
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Rust
         run: |
@@ -34,10 +34,10 @@ jobs:
 
       # Tests, builds, packages, verifies the ZIP and runs --self-test / --smoke-test.
       - name: Build, test, and package Windows release
-        run: ./package-release.ps1
+        run: ./package-release.ps1 -SkipSmokeTest
 
       - name: Upload application package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: EmpireModManager-win-x64
           path: |
@@ -48,7 +48,7 @@ jobs:
 
       - name: Upload test diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: test-diagnostics
           path: |

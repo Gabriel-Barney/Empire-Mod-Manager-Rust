@@ -1,8 +1,11 @@
-param()
+param(
+    # GitHub-hosted runners have no OpenGL 2.0, so CI skips the GUI smoke test.
+    [switch]$SkipSmokeTest
+)
 
 # Builds the release executable, packages it with an update manifest, verifies the
 # ZIP, runs --self-test and --smoke-test on the extracted copy, and writes the ZIP and
-# SHA-256 checksum to releases/.
+# SHA-256 checksum to releases/. Pass -SkipSmokeTest on machines without OpenGL 2.0.
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -54,7 +57,9 @@ try {
     # Run checks on a copy so test output never enters the package.
     $checks = Join-Path $work 'checks'
     Copy-Item -LiteralPath $verified -Destination $checks -Recurse
-    foreach ($check in '--self-test', '--smoke-test') {
+    $checkList = @('--self-test')
+    if ($SkipSmokeTest) { Write-Host 'Skipping --smoke-test (no OpenGL on this machine).' } else { $checkList += '--smoke-test' }
+    foreach ($check in $checkList) {
         Write-Host "Running $check..."
         $process = Start-Process -FilePath (Join-Path $checks 'EmpireModManager.exe') -ArgumentList $check -WorkingDirectory $checks -PassThru
         if (-not $process.WaitForExit(120000)) { $process.Kill(); throw "$check timed out." }
